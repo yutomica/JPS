@@ -1,18 +1,13 @@
-#!/Users/yuu/Projects/JPS/.venv/bin/python
-"""Run run_daily.sh and email the log written by that execution.
-
-SMTP settings are read from .env. Required: SMTP_HOST, SMTP_TO, and either
-SMTP_FROM or SMTP_USER. SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_USE_SSL,
-and SMTP_STARTTLS are optional depending on the mail server.
-"""
+#!/usr/bin/env python3
+"""Email the result and log produced by run_daily.sh."""
 
 from __future__ import annotations
 
+import argparse
 import os
 import smtplib
 import socket
 import ssl
-import subprocess
 import sys
 from datetime import datetime
 from email.message import EmailMessage
@@ -21,8 +16,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
-RUN_DAILY = PROJECT_DIR / "run_daily.sh"
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 DAILY_LOG = PROJECT_DIR / "logs" / "cron_execution.log"
 
 
@@ -99,34 +93,44 @@ def send_mail(subject: str, body: str) -> None:
             smtp.send_message(message)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Email the result and log produced by run_daily.sh."
+    )
+    parser.add_argument(
+        "--exit-code",
+        type=int,
+        required=True,
+        help="Exit code returned by src/main.py.",
+    )
+    parser.add_argument(
+        "--log-offset",
+        type=int,
+        default=0,
+        help="Byte offset where the current execution starts in the daily log.",
+    )
+    return parser.parse_args()
+
+
 def main() -> int:
+    args = parse_args()
     load_dotenv(PROJECT_DIR / ".env")
-    smtp_settings()  # Validate before starting the daily batch.
-
-    if not RUN_DAILY.is_file():
-        raise FileNotFoundError(f"Daily batch script not found: {RUN_DAILY}")
-
-    DAILY_LOG.parent.mkdir(parents=True, exist_ok=True)
-    start_size = DAILY_LOG.stat().st_size if DAILY_LOG.exists() else 0
-    started_at = datetime.now().astimezone()
-    result = subprocess.run(["/bin/bash", str(RUN_DAILY)], cwd=PROJECT_DIR)
-    finished_at = datetime.now().astimezone()
-
-    status = "SUCCESS" if result.returncode == 0 else "FAILED"
-    subject = f"[JPS Daily][{status}] {started_at:%Y-%m-%d} ({socket.gethostname()})"
-    log_text = appended_log(start_size) or "No log output was written."
+    status = "SUCCESS" if args.exit_code == 0 else "FAILED"
+    sent_at = datetime.now().astimezone()
+    subject = f"[JPS Daily][{status}] {sent_at:%Y-%m-%d} ({socket.gethostname()})"
+    log_text = appended_log(args.log_offset) or "No log output was written."
     body = (
         f"JPS daily batch result\n\n"
         f"Status: {status}\n"
-        f"Exit code: {result.returncode}\n"
-        f"Started: {started_at.isoformat()}\n"
-        f"Finished: {finished_at.isoformat()}\n"
+        f"Exit code: {args.exit_code}\n"
+        f"Sent: {sent_at.isoformat()}\n"
         f"Host: {socket.gethostname()}\n\n"
         f"--- cron_execution.log (this run) ---\n"
         f"{log_text}\n"
     )
     send_mail(subject, body)
-    return result.returncode
+    print("Daily batch result email sent successfully.")
+    return 0
 
 
 if __name__ == "__main__":

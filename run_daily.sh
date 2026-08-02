@@ -13,12 +13,22 @@ PYTHON_EXE="${PROJECT_DIR}/.venv/bin/python"
 # 3. ログファイルの保存場所
 LOG_FILE="${PROJECT_DIR}/logs/cron_execution.log"
 
+# 4. 実行結果のメール送信スクリプト
+EMAIL_SCRIPT="${PROJECT_DIR}/src/run_daily_with_email.py"
+
 # ========================================================
 # 実行処理
 # ========================================================
 
 # ログディレクトリがない場合は作成
 mkdir -p "${PROJECT_DIR}/logs"
+
+# メール本文へ今回の実行ログだけを載せるため、実行前のサイズを記録
+if [ -f "$LOG_FILE" ]; then
+    LOG_START_SIZE=$(wc -c < "$LOG_FILE" | tr -d ' ')
+else
+    LOG_START_SIZE=0
+fi
 
 # 実行日時点の日付を取得 (YYYY-MM-DD形式)
 TARGET_DATE=$(date "+%Y-%m-%d")
@@ -46,4 +56,17 @@ else
     echo "Daily Batch Failed with exit code $EXIT_CODE at: $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
 fi
 
-exit $EXIT_CODE
+# 今回の実行結果をメール送信
+"$PYTHON_EXE" "$EMAIL_SCRIPT" \
+    --exit-code "$EXIT_CODE" \
+    --log-offset "$LOG_START_SIZE" >> "$LOG_FILE" 2>&1
+MAIL_EXIT_CODE=$?
+
+if [ $MAIL_EXIT_CODE -ne 0 ]; then
+    echo "Result email failed with exit code $MAIL_EXIT_CODE at: $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
+fi
+
+if [ $EXIT_CODE -ne 0 ]; then
+    exit $EXIT_CODE
+fi
+exit $MAIL_EXIT_CODE
