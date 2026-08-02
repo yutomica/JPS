@@ -1,5 +1,5 @@
 
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from .base_loader import BaseLoader
 
 class FinancialsLoader(BaseLoader):
@@ -8,19 +8,25 @@ class FinancialsLoader(BaseLoader):
     """
     def run(self, target_date=None):
         date_to_fetch = self.get_target_date(target_date)
-        if isinstance(date_to_fetch, (datetime, date)):
-            date_str = date_to_fetch.strftime("%Y%m%d")
-        else:
-            date_str = date_to_fetch.replace("-", "") # v2もYYYYMMDD形式
-        self.logger.info(f"Fetching financial info (v2) for date: {date_str}")
-        response = self.api_client.get("/fins/summary", params={"date": date_str})
-        if len(response) == 0:
+        if isinstance(date_to_fetch, datetime):
+            date_to_fetch = date_to_fetch.date()
+        elif not isinstance(date_to_fetch, date):
+            date_to_fetch = datetime.strptime(date_to_fetch.replace("-", ""), "%Y%m%d").date()
+        data = []
+        current_date = date_to_fetch - timedelta(days=7)
+        while current_date <= date_to_fetch:
+            date_str = current_date.strftime("%Y%m%d")
+            self.logger.info(f"Fetching financial info (v2) for date: {date_str}")
+            response = self.api_client.get("/fins/summary", params={"date": date_str})
+            data.extend(response.get('data', []))
+            current_date += timedelta(days=1)
+        if not data:
             self.logger.warning("No financial data received.")
             return
         # DB用データリストの作成
         # APIのレスポンスキーとDBのカラム名が一致しているか確認しながらマッピング
         records = []
-        for item in response['data']:
+        for item in data:
             record = {
                 'DiscDate': item.get('DiscDate'),
                 'DiscTime': item.get('DiscTime'),

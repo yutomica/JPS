@@ -1,6 +1,7 @@
 from datetime import datetime, date, timedelta
 import yfinance as yf
 import pandas as pd
+from sqlalchemy import select, func
 from .base_loader import BaseLoader
 
 def fetch_nikkei_225_daily(start_date, end_date):
@@ -38,40 +39,46 @@ class IndicesN225Loader(BaseLoader):
     def run(self, target_date=None):
         self.logger.info("Fetching N225 index data...")
         date_to_fetch = self.get_target_date(target_date)
-        if isinstance(date_to_fetch, (datetime, date)):
-            date_str = date_to_fetch.strftime("%Y%m%d")
-            dt_obj = date_to_fetch
-        else:
-            date_str = date_to_fetch.replace("-", "") # v2もYYYYMMDD形式
-            dt_obj = datetime.strptime(date_str, "%Y%m%d")
-        # yfinanceからダウンロード
-        start = dt_obj.strftime("%Y-%m-%d")
-        end = (dt_obj + timedelta(days=1)).strftime("%Y-%m-%d")
-        try:
-            nikkei_data = fetch_nikkei_225_daily(start, end)
-        except RuntimeError as error:
-            # ここでスクリプト内のエラーメッセージをキャッチして表示します
-            self.logger.warning(f"Cannot fetch Nikkei 225 data: {error}")
-            return
+        if isinstance(date_to_fetch, datetime):
+            date_to_fetch = date_to_fetch.date()
+        elif not isinstance(date_to_fetch, date):
+            date_to_fetch = datetime.strptime(date_to_fetch.replace("-", ""), "%Y%m%d").date()
+        with self.db_manager.engine.connect() as conn:
+            latest_date = conn.execute(select(func.max(self.db_manager.indices_n225.c.Date))).scalar()
+        current_date = latest_date + timedelta(days=1) if latest_date and latest_date < date_to_fetch else date_to_fetch
 
-        # データが空（祝日など）の場合はスキップ
-        if nikkei_data.empty:
-            self.logger.info(f"No Nikkei 225 data found for {start}. (Market holiday?)")
-            return
+        while current_date <= date_to_fetch:
+            # yfinanceからダウンロード
+            start = current_date.strftime("%Y-%m-%d")
+            end = (current_date + timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                nikkei_data = fetch_nikkei_225_daily(start, end)
+            except RuntimeError as error:
+                # ここでスクリプト内のエラーメッセージをキャッチして表示します
+                self.logger.warning(f"Cannot fetch Nikkei 225 data: {error}")
+                current_date += timedelta(days=1)
+                continue
 
-        # DB用データリストの作成
-        # APIのレスポンスキーとDBのカラム名が一致しているか確認しながらマッピング
-        records = []
-        for row in nikkei_data.itertuples():
-            record = {
-                "Date": row.Index.strftime('%Y-%m-%d'),
-                "Open": float(row.Open),
-                "High": float(row.High),
-                "Low": float(row.Low),
-                "Close": float(row.Close),
-                "Volume": float(row.Volume),
-            }
-            records.append(record)
+            # データが空（祝日など）の場合はスキップ
+            if nikkei_data.empty:
+                self.logger.info(f"No Nikkei 225 data found for {start}. (Market holiday?)")
+                current_date += timedelta(days=1)
+                continue
 
-        # DBへ保存
-        self.db_manager.upsert("indices_n225", records)
+            # DB用データリストの作成
+            # APIのレスポンスキーとDBのカラム名が一致しているか確認しながらマッピング
+            records = []
+            for row in nikkei_data.itertuples():
+                record = {
+                    "Date": row.Index.strftime('%Y-%m-%d'),
+                    "Open": float(row.Open),
+                    "High": float(row.High),
+                    "Low": float(row.Low),
+                    "Close": float(row.Close),
+                    "Volume": float(row.Volume),
+                }
+                records.append(record)
+
+            # DBへ保存
+            self.db_manager.upsert("indices_n225", records)
+            current_date += timedelta(days=1)

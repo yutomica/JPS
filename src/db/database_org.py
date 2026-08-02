@@ -1,5 +1,5 @@
 import logging
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Float, Date, BigInteger, Text, inspect
+from sqlalchemy import create_engine, MetaData, Table, Column, String, Float, Double, Date, BigInteger, Text, inspect, text
 from sqlalchemy.dialects.mysql import insert, INTEGER, BIGINT, VARCHAR, CHAR
 from sqlalchemy.engine import Engine
 
@@ -63,12 +63,12 @@ class DatabaseManager_ORG:
             Column('LowerLimit', String(10), comment='日通ストップ安フラグ（0：ストップ安以外, 1：ストップ安）'),
             Column('Volume', Float, comment='出来高'), # API仕様上はNumberだが、大きな値になるためFloatかBigInt推奨
             Column('Turnover', Float, comment='売買代金'),
-            Column('AdjustmentFactor', Float, comment='調整係数'),
-            Column('AdjustmentOpen', Float, comment='調整後始値'),
-            Column('AdjustmentHigh', Float, comment='調整後高値'),
-            Column('AdjustmentLow', Float, comment='調整後安値'),
-            Column('AdjustmentClose', Float, comment='調整後終値'),
-            Column('AdjustmentVolume', Float, comment='調整後出来高'),
+            Column('AdjustmentFactor', Double, comment='調整係数'),
+            Column('AdjustmentOpen', Double, comment='調整後始値'),
+            Column('AdjustmentHigh', Double, comment='調整後高値'),
+            Column('AdjustmentLow', Double, comment='調整後安値'),
+            Column('AdjustmentClose', Double, comment='調整後終値'),
+            Column('AdjustmentVolume', Double, comment='調整後出来高'),
         )
         
         # ==============================================================================
@@ -304,9 +304,9 @@ class DatabaseManager_ORG:
         self.short_sale_report = Table(
             'short_sale_report', self.metadata,
             Column('DiscDate', Date, primary_key=True),
-            Column('CalcDate', Date),
+            Column('CalcDate', Date, primary_key=True),
             Column('Code', CHAR(6), primary_key=True),
-            Column('SSName', String(255)),
+            Column('SSName', String(255, collation='utf8mb3_bin'), primary_key=True),
             Column('SSAddr', String(255)),
             Column('DICName', String(255)),
             Column('DICAddr', String(255)),
@@ -316,7 +316,7 @@ class DatabaseManager_ORG:
             Column('ShrtPosUnits', Float),
             Column('PrevRptDate', String(100)),
             Column('PrevRptRatio', Float),
-            Column('Notes', String(512)),
+            Column('Notes', Text),
         )
         
         # ==============================================================================
@@ -395,6 +395,16 @@ class DatabaseManager_ORG:
         """
         try:
             self.metadata.create_all(self.engine)
+            primary_key = inspect(self.engine).get_pk_constraint('short_sale_report').get('constrained_columns', [])
+            if primary_key != ['DiscDate', 'CalcDate', 'Code', 'SSName']:
+                with self.engine.begin() as conn:
+                    conn.execute(text("""
+                        ALTER TABLE short_sale_report
+                        MODIFY CalcDate DATE NOT NULL,
+                        MODIFY SSName VARCHAR(255) NOT NULL,
+                        DROP PRIMARY KEY,
+                        ADD PRIMARY KEY (DiscDate, CalcDate, Code, SSName)
+                    """))
             self.logger.info("Tables initialized successfully.")
         except Exception as e:
             self.logger.error(f"Failed to initialize database tables: {e}")

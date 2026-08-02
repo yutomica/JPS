@@ -1,4 +1,5 @@
 from datetime import datetime, date
+from sqlalchemy import text
 from .base_loader import BaseLoader
 
 class ListedInfoLoader(BaseLoader):
@@ -8,19 +9,32 @@ class ListedInfoLoader(BaseLoader):
     def run(self, target_date=None):
         self.logger.info("Fetching listed info (v2)...")
         date_to_fetch = self.get_target_date(target_date)
-        if isinstance(date_to_fetch, (datetime, date)):
-            date_str = date_to_fetch.strftime("%Y%m%d")
-        else:
-            date_str = date_to_fetch.replace("-", "") # v2もYYYYMMDD形式
-        response = self.api_client.get("/equities/master", params={"date": date_str})
-        if len(response) == 0:
+        if isinstance(date_to_fetch, datetime):
+            date_to_fetch = date_to_fetch.date()
+        elif not isinstance(date_to_fetch, date):
+            date_to_fetch = datetime.strptime(date_to_fetch.replace("-", ""), "%Y%m%d").date()
+        with self.db_manager.engine.connect() as conn:
+            missing_dates = list(conn.execute(text("""
+                SELECT DISTINCT p.Date
+                FROM (SELECT DISTINCT Date FROM daily_prices WHERE Date <= :target_date) p
+                LEFT JOIN (SELECT DISTINCT Date FROM listed_info) l ON l.Date = p.Date
+                WHERE p.Date <= :target_date AND l.Date IS NULL
+                ORDER BY p.Date
+            """), {"target_date": date_to_fetch}).scalars())
+        if date_to_fetch not in missing_dates:
+            missing_dates.append(date_to_fetch)
+        data = []
+        for current_date in missing_dates:
+            response = self.api_client.get("/equities/master", params={"date": current_date.strftime("%Y%m%d")})
+            data.extend(response.get('data', []))
+        if not data:
             self.logger.warning("No listed info data received.")
             return
 
         # DB用データリストの作成
         # APIのレスポンスキーとDBのカラム名が一致しているか確認しながらマッピング
         records = []
-        for item in response['data']:
+        for item in data:
             record = {
                 "Code": item.get("Code"),
                 "Date": item.get("Date"),

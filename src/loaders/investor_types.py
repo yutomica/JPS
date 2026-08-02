@@ -1,4 +1,4 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from .base_loader import BaseLoader
 
 class InvestorTypesLoader(BaseLoader):
@@ -9,15 +9,17 @@ class InvestorTypesLoader(BaseLoader):
     def run(self, target_date=None):
         # 日付文字列の取得 (YYYYMMDD形式)
         date_to_fetch = self.get_target_date(target_date)
-        if isinstance(date_to_fetch, (datetime, date)):
-            date_str = date_to_fetch.strftime("%Y%m%d")
-        else:
-            date_str = str(date_to_fetch).replace("-", "")
+        if isinstance(date_to_fetch, datetime):
+            date_to_fetch = date_to_fetch.date()
+        elif not isinstance(date_to_fetch, date):
+            date_to_fetch = datetime.strptime(str(date_to_fetch).replace("-", ""), "%Y%m%d").date()
+        date_str = date_to_fetch.strftime("%Y%m%d")
 
         self.logger.info(f"Fetching investor trading types (v2) for date: {date_str}")
 
         # APIリクエスト
-        params = {"from": date_str, "to": date_str}
+        date_from = date_to_fetch - timedelta(days=365)
+        params = {"from": date_from.strftime("%Y%m%d"), "to": date_str}
         response = self.api_client.get("/equities/investor-types", params=params)
         if len(response) == 0:
             self.logger.warning(f"No data found for {date_str}.")

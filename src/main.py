@@ -4,6 +4,7 @@ import logging
 import logging.config
 import argparse
 from datetime import datetime
+from sqlalchemy import text
 from dotenv import load_dotenv
 
 try:
@@ -181,7 +182,20 @@ def main():
         # sp_d更新
         logger.info(">>> Updating sp_d Table in JPS Database...")
         processor_spd = SPDProcessor(db_manager_org, db_manager_jps)
-        processor_spd.run(target_date=target_date)
+        with db_manager_org.engine.connect() as conn:
+            missing_dates = list(conn.execute(text("""
+                SELECT p.Date
+                FROM (
+                    SELECT Date FROM org.daily_prices
+                    WHERE Date <= :target_date
+                    GROUP BY Date HAVING COUNT(Close) > 0
+                ) p
+                LEFT JOIN jps.sp_d d ON d.date = p.Date
+                WHERE d.date IS NULL
+                ORDER BY p.Date
+            """), {"target_date": target_date}).scalars())
+        for missing_date in missing_dates:
+            processor_spd.run(target_date=missing_date)
 
         # scode_list更新
         logger.info(">>> Updating scode_list Table in JPS Database...")
@@ -196,7 +210,21 @@ def main():
         # セクターリターン更新
         logger.info(">>> Updating sector_return Table in JPS Database...")
         processor_sector_return = SectorReturnProcessor(db_manager_org, db_manager_jps)
-        processor_sector_return.run(target_date=target_date)
+        with db_manager_org.engine.connect() as conn:
+            missing_dates = list(conn.execute(text("""
+                SELECT p.Date
+                FROM (
+                    SELECT Date FROM org.daily_prices
+                    WHERE Date <= :target_date
+                    AND Date > (SELECT MIN(date) FROM jps.sector_return)
+                    GROUP BY Date HAVING COUNT(AdjustmentClose) > 0
+                ) p
+                LEFT JOIN jps.sector_return s ON s.date = p.Date
+                WHERE s.date IS NULL
+                ORDER BY p.Date
+            """), {"target_date": target_date}).scalars())
+        for missing_date in missing_dates:
+            processor_sector_return.run(target_date=missing_date)
         
         logger.info("=== All tasks completed successfully ===")
 
