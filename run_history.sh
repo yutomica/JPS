@@ -4,29 +4,42 @@
 # J-Quants Historical Data Loader (MacOS版)
 # ==========================================
 
-# 設定
-START_DATE="2016-02-01"
-END_DATE="2025-12-30"
+# 実行対象日（YYYY-MM-DD形式）
+# 必要な日付をこのリストに追加してください。
+TARGET_DATES=(
+  "2021-05-14"
+  "2022-10-19"
+  "2022-10-20"
+  "2022-10-21"
+  "2022-10-24"
+  "2022-10-25"
+  "2023-01-25"
+  "2024-08-15"
+  "2024-09-09"
+  "2024-11-13"
+  "2024-12-06"
+  "2025-01-06"
+  "2025-11-20"
+  "2026-05-11"
+)
+
 LOG_FILE="./logs/history_load.log"
 PYTHON_CMD="python" # 環境に合わせて "python3" や "venv/bin/python" に変更してください
 
 # 実行開始ログ
-echo "=== Batch Process Started: $START_DATE to $END_DATE ===" > "$LOG_FILE"
+echo "=== Batch Process Started: ${#TARGET_DATES[@]} date(s) ===" > "$LOG_FILE"
 echo "Log file: $LOG_FILE"
 
-# ループ変数の初期化
-CURRENT_DATE="$START_DATE"
-
-# ループ処理 (現在日付が終了日付を過ぎるまで)
-while [[ "$CURRENT_DATE" < "$END_DATE" ]] || [[ "$CURRENT_DATE" == "$END_DATE" ]]; do
+# リストに定義された日付を順番に処理
+for TARGET_DATE in "${TARGET_DATES[@]}"; do
     
-    echo "Processing Date: $CURRENT_DATE" | tee -a "$LOG_FILE"
+    echo "Processing Date: $TARGET_DATE" | tee -a "$LOG_FILE"
     
     # ---------------------------------------------------------
     # Pythonスクリプト実行
     # 標準出力(1)と標準エラー出力(2)をログファイルに追記(>>)する
     # ---------------------------------------------------------
-    $PYTHON_CMD src/main.py --date "$CURRENT_DATE" >> "$LOG_FILE" 2>&1
+    "$PYTHON_CMD" src/main.py --date "$TARGET_DATE" >> "$LOG_FILE" 2>&1
     
     # 実行結果の簡易チェック（直前のコマンドが成功したか）
     if [ $? -eq 0 ]; then
@@ -34,14 +47,6 @@ while [[ "$CURRENT_DATE" < "$END_DATE" ]] || [[ "$CURRENT_DATE" == "$END_DATE" ]
     else
         echo "  -> Failed (Check logs)" | tee -a "$LOG_FILE"
     fi
-
-    # ---------------------------------------------------------
-    # 日付のインクリメント (MacOS / BSD dateコマンド仕様)
-    # -j: 日付を設定せず変換のみ
-    # -v+1d: 1日進める
-    # -f: 入力フォーマット指定
-    # ---------------------------------------------------------
-    CURRENT_DATE=$(date -j -v+1d -f "%Y-%m-%d" "$CURRENT_DATE" +%Y-%m-%d)
 
     # ---------------------------------------------------------
     # レートリミット対策 (重要)
