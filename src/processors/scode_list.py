@@ -1,8 +1,10 @@
 
 import pandas as pd
 import logging
+import os
+import uuid
 from datetime import datetime
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.types import CHAR, DATE, FLOAT, BIGINT, VARCHAR
 
 class scode_listProcessor:
@@ -67,8 +69,11 @@ class scode_listProcessor:
         df = df[target_cols]
 
         # 3. テーブル作成とインサート (jps.scode_list)
-        # to_sqlを使用すると、テーブル作成(CREATE)とインサートを同時に行えます
-        # if_exists='replace' により、既存テーブルがあれば削除して作り直します
+        # 本番テーブルへ直接if_exists='replace'を行うと、DROPとCREATEの間にテーブルが
+        # 存在しない時間が生じ、同時実行時には互いのテーブルを削除する競合も発生します。
+        # そこで一意なステージングテーブルへ全件を書き込み、書き込み完了後に本番名へ
+        # 切り替えます。MySQLでは複数テーブルのRENAME TABLEがアトミックなので、参照側は
+        # 更新前または更新後の完全なテーブルだけを参照し、途中状態を参照しません。
         # カラムの型定義 (適切な型でテーブルを作成するため)
         dtype_mapping = {
             'scode': CHAR(4),
@@ -81,16 +86,80 @@ class scode_listProcessor:
             'Zikasougaku': BIGINT(), # 時価総額は桁が大きいためBIGINT推奨
             'date': DATE()
         }
+        target_table = "scode_list"
+        unique_suffix = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        staging_table = f"{target_table}_staging_{unique_suffix}"
+        backup_table = f"{target_table}_backup_{unique_suffix}"
+        engine = self.db_manager_jps.engine
+
         try:
-            df.to_sql(
-                name='scode_list',
-                con=self.db_manager_jps.engine,
-                if_exists='replace', # 既存テーブルをDROPしてCREATE
-                index=False,
-                dtype=dtype_mapping
-            )
+            with engine.begin() as conn:
+                dialect_name = conn.dialect.name
+                if dialect_name in {"mysql", "mariadb"}:
+                    ddl_lock_wait = int(os.getenv("JPS_DDL_LOCK_WAIT_SECONDS", "60"))
+                    if ddl_lock_wait < 1:
+                        raise ValueError("JPS_DDL_LOCK_WAIT_SECONDS must be at least 1.")
+                    # プロセス排他をすり抜ける別ホストの処理や、手動SQLがメタデータ
+                    # ロックを保持していても無期限には待ちません。60秒で明示的に失敗し、
+                    # cronの失敗通知と次回実行による回復へつなげます。
+                    conn.execute(
+                        text("SET SESSION lock_wait_timeout = :seconds"),
+                        {"seconds": ddl_lock_wait},
+                    )
+
+                df.to_sql(
+                    name=staging_table,
+                    con=conn,
+                    if_exists='fail',
+                    index=False,
+                    dtype=dtype_mapping
+                )
+
+                preparer = conn.dialect.identifier_preparer
+                target_q = preparer.quote(target_table)
+                staging_q = preparer.quote(staging_table)
+                backup_q = preparer.quote(backup_table)
+                target_exists = inspect(conn).has_table(target_table)
+
+                if dialect_name in {"mysql", "mariadb"}:
+                    if target_exists:
+                        # 2組の名前変更を単一文で実行するため、本番名が一瞬消えることも、
+                        # 新旧データが混在することもありません。旧テーブルは切替完了後に削除します。
+                        conn.execute(text(
+                            f"RENAME TABLE {target_q} TO {backup_q}, "
+                            f"{staging_q} TO {target_q}"
+                        ))
+                        conn.execute(text(f"DROP TABLE {backup_q}"))
+                    else:
+                        conn.execute(text(f"RENAME TABLE {staging_q} TO {target_q}"))
+                elif dialect_name == "sqlite":
+                    # ローカル開発用SQLiteではDDLがトランザクション対象になるため、同じ
+                    # トランザクション内で旧テーブル削除とステージング名変更を行います。
+                    if target_exists:
+                        conn.execute(text(f"DROP TABLE {target_q}"))
+                    conn.execute(text(
+                        f"ALTER TABLE {staging_q} RENAME TO {target_q}"
+                    ))
+                else:
+                    raise RuntimeError(
+                        f"Atomic scode_list replacement is unsupported for {dialect_name}."
+                    )
+
             self.logger.info("Successfully updated jps.scode_list.")
             
         except Exception as e:
             self.logger.error(f"Failed to update scode_list: {e}")
-
+            # 本番テーブル切替前に失敗した場合だけステージングが残る可能性があります。
+            # クリーンアップは新しい接続で試み、元の例外を必ず再送出してmain.pyとcronへ
+            # 失敗を伝えます。旧実装のようにログだけ出して成功扱いにはしません。
+            try:
+                with engine.begin() as cleanup_conn:
+                    staging_q = cleanup_conn.dialect.identifier_preparer.quote(staging_table)
+                    cleanup_conn.execute(text(f"DROP TABLE IF EXISTS {staging_q}"))
+            except Exception as cleanup_error:
+                self.logger.warning(
+                    "Failed to remove staging table %s after error: %s",
+                    staging_table,
+                    cleanup_error,
+                )
+            raise

@@ -154,10 +154,24 @@ DB_CONNECTION_JPS=mysql+pymysql://user:password@localhost:3306/jps?charset=utf8m
 
 実行日を`--date`へ渡し、結果を`logs/cron_execution.log`へ追記します。バッチ終了後は`src/run_daily_with_email.py`を呼び出し、今回分の実行結果とログをメール送信します。`run_daily.sh`の`PROJECT_DIR`は絶対パスで定義されているため、プロジェクトを別の場所へ移した場合は修正してください。
 
+`src/main.py`は`logs/jps_etl.lock`を使ってプロセス全体を排他制御します。日次、履歴、手動実行のいずれかが動作中の場合、後から起動した処理は終了コード75で終了します。ロックはプロセス終了時にOSが解放するため、異常終了後にロックファイルが残っていても手動削除は不要です。
+
 cronの設定例です。
 
 ```cron
-0 18 * * * /Users/yuu/Projects/JPS/run_daily.sh
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+0 18 * * * /bin/bash /Users/yuu/Projects/JPS/run_daily.sh >> /Users/yuu/Projects/JPS/logs/cron_wrapper.log 2>&1
+```
+
+J-Quants APIとMySQLの待機上限は`.env`で任意に調整できます。未設定時は以下の値が使用されます。
+
+```dotenv
+JQ_CONNECT_TIMEOUT_SECONDS=15
+JQ_READ_TIMEOUT_SECONDS=120
+JQ_MAX_RETRIES=3
+JQ_RETRY_BACKOFF_SECONDS=1
+JPS_DDL_LOCK_WAIT_SECONDS=60
 ```
 
 ### 実行結果をメール送信
@@ -177,11 +191,11 @@ SMTP_STARTTLS=true
 
 `SMTP_TO`にはカンマ区切りで複数の宛先を指定できます。SSL接続を使う場合は一般に`SMTP_USE_SSL=true`、`SMTP_STARTTLS=false`とします。
 
-cronでは、これまでどおり`run_daily.sh`を実行します。メール送信スクリプトをcronへ直接登録する必要はありません。日次処理に失敗した場合はその終了コードを維持し、日次処理が成功してメール送信だけに失敗した場合はメール送信の終了コードを返します。いずれのエラーも`logs/cron_execution.log`へ記録されます。
+cronでは、これまでどおり`run_daily.sh`を実行します。メール送信スクリプトをcronへ直接登録する必要はありません。日次処理に失敗した場合はその終了コードを維持し、日次処理が成功してメール送信だけに失敗した場合はメール送信の終了コードを返します。重複起動は`SKIPPED_ALREADY_RUNNING`、その他のエラーは`FAILED`として通知され、いずれも`logs/cron_execution.log`へ記録されます。
 
 ### 指定した複数日の履歴取得
 
-`run_history.sh`の`TARGET_DATES`と`PYTHON_CMD`を環境に合わせて編集してから実行します。
+`run_history.sh`の`TARGET_DATES`を編集してから実行します。Pythonはプロジェクトの`.venv/bin/python`を絶対パスで使用します。
 
 ```bash
 ./run_history.sh

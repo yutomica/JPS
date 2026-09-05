@@ -1,5 +1,11 @@
 #!/bin/bash
 
+# 未定義変数を即座にエラーにし、cronの限定された環境でも意図しない空パスを
+# 使用しないようにします。各コマンドの終了コードは下で個別に通知するため、
+# set -eは使用せず、メール送信まで確実に到達させます。
+set -u
+umask 077
+
 # ========================================================
 # 設定エリア: 環境に合わせてパスを確認・修正してください
 # ========================================================
@@ -44,6 +50,13 @@ cd "$PROJECT_DIR" || {
     exit 1
 }
 
+# cronは対話シェルとPATHや仮想環境が異なるため、絶対パスで指定したPythonが
+# 実行可能かを事前確認します。失敗理由をログへ明示し、曖昧なcommand not foundを防ぎます。
+if [ ! -x "$PYTHON_EXE" ]; then
+    echo "Error: Python executable not found or not executable: $PYTHON_EXE" >> "$LOG_FILE"
+    exit 1
+fi
+
 # Pythonスクリプトの実行
 # 【修正箇所】取得した日付を --date 引数で渡す
 "$PYTHON_EXE" src/main.py --date "$TARGET_DATE" >> "$LOG_FILE" 2>&1
@@ -52,6 +65,10 @@ EXIT_CODE=$?
 # 終了ログ
 if [ $EXIT_CODE -eq 0 ]; then
     echo "Daily Batch Completed Successfully at: $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
+elif [ $EXIT_CODE -eq 75 ]; then
+    # main.pyの共通flockを取得できなかった場合です。先行処理を妨害せず終了し、
+    # メールではSKIPPED_ALREADY_RUNNINGとして通常障害と区別して通知します。
+    echo "Daily Batch Skipped: another JPS ETL process is running at: $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
 else
     echo "Daily Batch Failed with exit code $EXIT_CODE at: $(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE"
 fi

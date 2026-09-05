@@ -115,7 +115,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     load_dotenv(PROJECT_DIR / ".env")
-    status = "SUCCESS" if args.exit_code == 0 else "FAILED"
+    # 終了コード75は処理失敗ではなく、先行ETLがロックを保持していたため実行を
+    # 見送った状態です。通常障害と区別した件名にすることで、運用者が不要な再実行を
+    # 行ってさらに競合させることを防ぎます。
+    if args.exit_code == 0:
+        status = "SUCCESS"
+    elif args.exit_code == 75:
+        status = "SKIPPED_ALREADY_RUNNING"
+    else:
+        status = "FAILED"
     sent_at = datetime.now().astimezone()
     subject = f"[JPS Daily][{status}] {sent_at:%Y-%m-%d} ({socket.gethostname()})"
     log_text = appended_log(args.log_offset) or "No log output was written."

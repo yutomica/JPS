@@ -41,6 +41,12 @@ from src.processors.sp_d import SPDProcessor
 from src.processors.scode_list import scode_listProcessor
 from src.processors.revise_SPX import revise_SPXProcessor
 from src.processors.sector_return import SectorReturnProcessor
+from src.process_lock import AlreadyRunningError, acquire_process_lock, release_process_lock
+
+
+# sysexits.h の EX_TEMPFAIL と同じ75を重複起動専用の終了コードにします。
+# run_daily.shはこの値を通常の処理失敗と区別して通知できます。
+ALREADY_RUNNING_EXIT_CODE = 75
 
 def setup_logging():
     """
@@ -92,17 +98,38 @@ def main():
     args = parse_args()
     target_date = args.date
     
-    if target_date:
-        logger.info(f"=== JPS ETL Process Started (Target Date: {target_date.strftime('%Y-%m-%d')}) ===")
-    else:
-        logger.info("=== JPS ETL Process Started (Auto Mode) ===")
-
-    # .envファイルから環境変数を読み込み
-    load_dotenv(os.path.join(project_root, '.env'))
-    jq_api_key = os.getenv("JQ_API_KEY")
-    api_client = JQuantsApiClient(api_key=jq_api_key)
+    lock_file = None
+    api_client = None
 
     try:
+        # 排他制御を共通入口であるmain.pyに置くことで、cronのrun_daily.shだけでなく、
+        # run_history.shや手動実行を含む全経路の同時起動を防ぎます。シェルごとの個別ロックでは
+        # 別経路からの起動を防げないため、この位置でETL全体のロックを取得します。
+        lock_file = acquire_process_lock(
+            os.path.join(project_root, "logs", "jps_etl.lock")
+        )
+    except AlreadyRunningError as error:
+        logger.error("JPS ETL was not started: %s", error)
+        return ALREADY_RUNNING_EXIT_CODE
+
+    try:
+        if target_date:
+            logger.info(f"=== JPS ETL Process Started (Target Date: {target_date.strftime('%Y-%m-%d')}) ===")
+        else:
+            logger.info("=== JPS ETL Process Started (Auto Mode) ===")
+
+        # タイムアウトと再試行回数は.envから調整可能にしつつ、安全な有限値を既定値にします。
+        # 障害時に設定ミスも明示的な失敗として通知されるよう、この初期化もtry内で行います。
+        load_dotenv(os.path.join(project_root, '.env'))
+        jq_api_key = os.getenv("JQ_API_KEY")
+        api_client = JQuantsApiClient(
+            api_key=jq_api_key,
+            connect_timeout=float(os.getenv("JQ_CONNECT_TIMEOUT_SECONDS", "15")),
+            read_timeout=float(os.getenv("JQ_READ_TIMEOUT_SECONDS", "120")),
+            max_retries=int(os.getenv("JQ_MAX_RETRIES", "3")),
+            backoff_factor=float(os.getenv("JQ_RETRY_BACKOFF_SECONDS", "1")),
+        )
+
         # 共通コンポーネントの初期化
         
         # DBマネージャー（接続確立）
@@ -227,16 +254,19 @@ def main():
             processor_sector_return.run(target_date=missing_date)
         
         logger.info("=== All tasks completed successfully ===")
+        return 0
 
     except Exception as e:
         logger.exception(f"An unexpected error occurred: {e}")
-        # エラー時は非ゼロで終了し、スケジューラ（cron等）に失敗を通知する
-        sys.exit(1)
+        # エラー時は非ゼロを返し、run_daily.shからcron通知へ正確に伝播させます。
+        return 1
     finally:
-        # DB切断などの後処理が必要な場合
-        if 'db_manager' in locals():
-            # db_manager.close() # 実装に応じて
-            pass
+        if api_client is not None:
+            api_client.close()
+        if lock_file is not None:
+            # finallyで必ず閉じることで通常終了時に即時解放します。異常終了時もOSが
+            # ファイル記述子を閉じるため、次回cronが古いロックに阻害されません。
+            release_process_lock(lock_file)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
