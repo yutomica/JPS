@@ -1,24 +1,45 @@
 
 from datetime import datetime, date, timedelta
+from sqlalchemy import text
 from .base_loader import BaseLoader
 
 class FinancialsLoader(BaseLoader):
     """
     財務情報サマリを取得・更新するローダー
     """
-    def run(self, target_date=None):
+    def run(self, target_date=None, start_date=None):
         date_to_fetch = self.get_target_date(target_date)
         if isinstance(date_to_fetch, datetime):
             date_to_fetch = date_to_fetch.date()
         elif not isinstance(date_to_fetch, date):
             date_to_fetch = datetime.strptime(date_to_fetch.replace("-", ""), "%Y%m%d").date()
-        data = []
+        # 長期停止時は最終開示日まで戻る。公開遅延・訂正に備え7日間を再取得する。
+        with self.db_manager.engine.connect() as conn:
+            latest_date = conn.execute(text("SELECT MAX(DiscDate) FROM financials")).scalar()
         current_date = date_to_fetch - timedelta(days=7)
+        if latest_date:
+            latest_date = date.fromisoformat(str(latest_date)[:10])
+            current_date = min(current_date, latest_date - timedelta(days=7))
+        if start_date is not None:
+            current_date = date.fromisoformat(str(start_date)[:10])
+        if current_date > date_to_fetch:
+            raise ValueError("Financials start_date must not be after target_date.")
+        data = []
         while current_date <= date_to_fetch:
             date_str = current_date.strftime("%Y%m%d")
             self.logger.info(f"Fetching financial info (v2) for date: {date_str}")
-            response = self.api_client.get("/fins/summary", params={"date": date_str})
-            data.extend(response.get('data', []))
+            params = {"date": date_str}
+            seen_keys = set()
+            while True:
+                response = self.api_client.get("/fins/summary", params=params)
+                data.extend(response.get('data', []))
+                key = response.get('pagination_key')
+                if not key:
+                    break
+                if key in seen_keys:
+                    raise RuntimeError("Repeated financials pagination key.")
+                seen_keys.add(key)
+                params = {"date": date_str, "pagination_key": key}
             current_date += timedelta(days=1)
         if not data:
             self.logger.warning("No financial data received.")

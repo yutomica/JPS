@@ -1,8 +1,37 @@
 
 import pandas as pd
 import logging
-from datetime import datetime
+from datetime import date
+import math
 from sqlalchemy import text
+
+
+def find_missing_spd_dates(engine, target_date):
+    """個別株・指数の元データと保存済み主キーを照合する。"""
+    sql = """
+        WITH trading_dates AS (
+            SELECT Date FROM org.daily_prices
+            WHERE Date <= :target_date
+            GROUP BY Date HAVING COUNT(Close) > 0
+        )
+        SELECT DISTINCT p.Date AS missing_date
+        FROM org.daily_prices p JOIN trading_dates t ON t.Date = p.Date
+        LEFT JOIN jps.sp_d d ON d.scode = SUBSTR(p.Code, 1, 4) AND d.date = p.Date
+        WHERE p.Code LIKE '%0' AND d.scode IS NULL
+        UNION
+        SELECT i.Date FROM org.indices_topix i
+        LEFT JOIN jps.sp_d d ON d.scode = '0002' AND d.date = i.Date
+        WHERE i.Date <= :target_date AND d.scode IS NULL
+        UNION
+        SELECT i.Date FROM org.indices_n225 i
+        LEFT JOIN jps.sp_d d ON d.scode = '0001' AND d.date = i.Date
+        WHERE i.Date <= :target_date AND d.scode IS NULL
+        ORDER BY missing_date
+    """
+    with engine.connect() as conn:
+        return [date.fromisoformat(str(d)[:10]) for d in
+                conn.execute(text(sql), {"target_date": target_date}).scalars()]
+
 
 class SPDProcessor:
 
@@ -13,6 +42,10 @@ class SPDProcessor:
     
     def run(self, target_date=None):
         self.logger.info("Updating sp_d ...")
+        with self.db_manager_jps.engine.connect() as conn:
+            existing_codes = set(conn.execute(text(
+                "SELECT scode FROM sp_d WHERE date = :target_date"
+            ), {"target_date": target_date}).scalars())
         sql = """
             SELECT t1.Code, 'T' as mcode, t1.CompanyName as sname, t1.MarketCodeName as market,
                 t2.Open, t2.High, t2.Low, t2.Close, t2.Volume, t2.Turnover as Volume_p,t2.Date as date
@@ -22,6 +55,38 @@ class SPDProcessor:
         with self.db_manager_org.engine.connect() as conn:
             df = pd.read_sql(text(sql), con=conn, params={"target_date": target_date})
         df['scode'] = [x[:4] for x in df['Code']]
+        with self.db_manager_org.engine.connect() as conn:
+            expected_codes = {code[:4] for code in conn.execute(text("""
+                SELECT Code FROM daily_prices
+                WHERE Date = :target_date AND Code LIKE '%0'
+            """), {"target_date": target_date}).scalars()}
+        missing_master = expected_codes - set(df['scode']) - existing_codes
+        if missing_master:
+            raise RuntimeError(
+                f"Missing listed_info for {target_date}: {sorted(missing_master)}"
+            )
+        # 既存の調整済み価格を再計算せず、不足する主キーだけを追加する。
+        df = df.loc[~df['scode'].isin(existing_codes)].copy()
+
+        # 既に実行済みの分割・併合だけを適用する。未実行分は後段の
+        # revise_SPX が処理する。適用日は同処理の date <= exe_date に合わせる。
+        if not df.empty:
+            with self.db_manager_jps.engine.connect() as conn:
+                revisions = conn.execute(text("""
+                    SELECT scode, ratio FROM sp_rev_log
+                    WHERE exe_date >= :target_date ORDER BY exe_date
+                """), {"target_date": target_date}).all()
+            factors = {}
+            stock_codes = set(df['scode'])
+            for scode, ratio in revisions:
+                if scode not in stock_codes:
+                    continue
+                if ratio is None or not math.isfinite(ratio) or ratio <= 0:
+                    raise ValueError(f"Invalid applied split ratio for {scode}: {ratio}")
+                factors[scode] = factors.get(scode, 1.0) * ratio
+            adjustment = df['scode'].map(factors).fillna(1.0)
+            for col in ['Open', 'High', 'Low', 'Close']:
+                df[col] = pd.to_numeric(df[col]) / adjustment
 
         # ---------------------------------------------------------
         # 取引なし銘柄（VolumeがNULL）の補完処理
@@ -46,7 +111,7 @@ class SPDProcessor:
             # 3. メインのdfに前日終値をマージ（scodeをキーにする）
             # how='left'で元のdfの行数を維持します
             df = df.merge(prev_df, on='scode', how='left')
-            # 4. VolumeがNULLの行に対して、OHLCを前日終値(prev_close)で埋める
+            # 前日終値は既に調整済み。上で原価格を調整した後に補完し、二重調整を防ぐ。
             target_cols = ['Open', 'High', 'Low', 'Close']
             for col in target_cols:
                 # 対象カラムがNULLの場合、prev_closeの値で埋める
@@ -98,6 +163,8 @@ class SPDProcessor:
         # DB用データリストの作成
         records = []
         for _, row in df.iterrows():
+            if row['scode'] in existing_codes:
+                continue
             # NaN (Not a Number) を None に変換するヘルパー関数
             def clean_float(val):
                 if pd.isna(val): return None
@@ -118,4 +185,4 @@ class SPDProcessor:
             records.append(record)
         
         # DBへ保存
-        self.db_manager_jps.upsert("sp_d", records)
+        self.db_manager_jps.upsert("sp_d", records, update_existing=False)

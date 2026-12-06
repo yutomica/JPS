@@ -3,7 +3,7 @@ import sys
 import logging
 import logging.config
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import text
 from dotenv import load_dotenv
 
@@ -37,7 +37,7 @@ from loaders.short_sale_report import ShortSaleReportLoader
 from src.loaders.margin_alert import MarginAlertLoader
 from src.loaders.indices_ohlc import IndicesOHLCLoader
 from src.loaders.indices_n225 import IndicesN225Loader
-from src.processors.sp_d import SPDProcessor 
+from src.processors.sp_d import SPDProcessor, find_missing_spd_dates
 from src.processors.scode_list import scode_listProcessor
 from src.processors.revise_SPX import revise_SPXProcessor
 from src.processors.sector_return import SectorReturnProcessor
@@ -82,6 +82,11 @@ def parse_args():
     """
     parser = argparse.ArgumentParser(description="J-Quants Daily Data Loader")
     parser.add_argument(
+        "--financials-from",
+        type=validate_date,
+        help="Re-fetch financial disclosures from this date, including older gaps.",
+    )
+    parser.add_argument(
         "--date",
         type=validate_date,
         help="Target date for data retrieval (Format: YYYY-MM-DD). If omitted, automatic date determination is used.",
@@ -96,7 +101,12 @@ def main():
     
     # 引数の解析
     args = parse_args()
-    target_date = args.date
+    target_date = args.date or datetime.combine(
+        (datetime.now() - timedelta(days=1)).date(), datetime.min.time()
+    )
+    if args.financials_from and args.financials_from > target_date:
+        logger.error("--financials-from must not be after --date.")
+        return 1
     
     lock_file = None
     api_client = None
@@ -140,20 +150,20 @@ def main():
         db_manager_jps.init_database()
 
         # 各ローダーの実行
-        # 銘柄情報
-        logger.info(">>> Processing Listed Info...")
-        loader_info = ListedInfoLoader(api_client, db_manager_org)
-        loader_info.run(target_date=target_date) # 全銘柄リストの更新
-
         # 日足株価
         logger.info(">>> Processing Daily Prices...")
         loader_prices = PricesLoader(api_client, db_manager_org)
         loader_prices.run(target_date=target_date) 
 
+        # 銘柄情報の不足日は保存済み株価から求めるため、株価取得後に補完する。
+        logger.info(">>> Processing Listed Info...")
+        loader_info = ListedInfoLoader(api_client, db_manager_org)
+        loader_info.run(target_date=target_date)
+
         # 財務情報
         logger.info(">>> Processing Financial Statements...")
         loader_financials = FinancialsLoader(api_client, db_manager_org)
-        loader_financials.run(target_date=target_date)
+        loader_financials.run(target_date=target_date, start_date=args.financials_from)
 
         # 決算カレンダー
         logger.info(">>> Processing Earnings Calendar...")
@@ -209,18 +219,7 @@ def main():
         # sp_d更新
         logger.info(">>> Updating sp_d Table in JPS Database...")
         processor_spd = SPDProcessor(db_manager_org, db_manager_jps)
-        with db_manager_org.engine.connect() as conn:
-            missing_dates = list(conn.execute(text("""
-                SELECT p.Date
-                FROM (
-                    SELECT Date FROM org.daily_prices
-                    WHERE Date <= :target_date
-                    GROUP BY Date HAVING COUNT(Close) > 0
-                ) p
-                LEFT JOIN jps.sp_d d ON d.date = p.Date
-                WHERE d.date IS NULL
-                ORDER BY p.Date
-            """), {"target_date": target_date}).scalars())
+        missing_dates = find_missing_spd_dates(db_manager_org.engine, target_date)
         for missing_date in missing_dates:
             processor_spd.run(target_date=missing_date)
 

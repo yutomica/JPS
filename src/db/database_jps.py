@@ -93,13 +93,14 @@ class DatabaseManager_JPS:
             self.logger.error(f"Failed to initialize database tables: {e}")
             raise
     
-    def upsert(self, table_name: str, records: list):
+    def upsert(self, table_name: str, records: list, *, update_existing: bool = True):
         """
         MySQLの 'INSERT ... ON DUPLICATE KEY UPDATE' 構文を使用してデータを登録します。
         既存のレコード（主キー重複）がある場合は値を更新します。
         Args:
             table_name (str): 対象のテーブル名 ('listed_info', 'daily_prices', 'financials')
             records (list): 辞書のリスト [{'col': val, ...}, ...]
+            update_existing (bool): Falseの場合は既存行を保持して不足行だけ追加する。
         """
         if not records:
             self.logger.info(f"No records to upsert for {table_name}.")
@@ -120,6 +121,11 @@ class DatabaseManager_JPS:
                     for c in target_table.columns
                     if not c.primary_key # 主キー以外の全カラムを更新対象にする
                 }
+                if not update_existing:
+                    # 重複キーをエラーにも更新にもせず、新規行だけを保存する。
+                    # INSERT IGNOREと異なり、型・NOT NULL等のエラーは隠さない。
+                    primary_key = next(iter(target_table.primary_key.columns))
+                    update_dict = {primary_key.name: primary_key}
                 # ON DUPLICATE KEY UPDATE 句を付与
                 upsert_stmt = stmt.on_duplicate_key_update(update_dict)
                 # 実行
