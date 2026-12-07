@@ -37,6 +37,7 @@ from loaders.short_sale_report import ShortSaleReportLoader
 from src.loaders.margin_alert import MarginAlertLoader
 from src.loaders.indices_ohlc import IndicesOHLCLoader
 from src.loaders.indices_n225 import IndicesN225Loader
+from src.processors.adjusted_volume import refresh_adjusted_volume
 from src.processors.sp_d import SPDProcessor, find_missing_spd_dates
 from src.processors.scode_list import scode_listProcessor
 from src.processors.revise_SPX import revise_SPXProcessor
@@ -232,6 +233,8 @@ def main():
         logger.info(">>> Revising SPX Data in JPS Database...")
         processor_revise_spx = revise_SPXProcessor(db_manager_jps)
         processor_revise_spx.run(target_date=target_date)
+
+        refresh_adjusted_volume(db_manager_jps.engine, api_client)
 
         # セクターリターン更新
         logger.info(">>> Updating sector_return Table in JPS Database...")

@@ -48,7 +48,7 @@ class SPDProcessor:
             ), {"target_date": target_date}).scalars())
         sql = """
             SELECT t1.Code, 'T' as mcode, t1.CompanyName as sname, t1.MarketCodeName as market,
-                t2.Open, t2.High, t2.Low, t2.Close, t2.Volume, t2.Turnover as Volume_p,t2.Date as date
+                t2.Open, t2.High, t2.Low, t2.Close, COALESCE(t2.VolumeExact, CAST(t2.Volume AS DOUBLE)) AS Volume, t2.Turnover as Volume_p,t2.Date as date
             FROM org.listed_info t1 INNER JOIN org.daily_prices t2 ON t1.Code = t2.Code
             WHERE t1.Date = :target_date AND t2.Date = :target_date AND t2.Code like '%%0'
         """

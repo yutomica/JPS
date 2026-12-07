@@ -26,7 +26,7 @@ from typing import Any, Iterable
 
 import requests
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Connection, Engine
 
 
@@ -276,6 +276,12 @@ class SectorReturnRebuilder:
                     f"LIKE {self.org_q}.`daily_prices`"
                 )
             )
+            stage_columns = inspect(conn).get_columns(ORG_RAW_STAGE, schema=self.org_schema)
+            if not any(col["name"] == "VolumeExact" for col in stage_columns):
+                conn.execute(text(
+                    f"ALTER TABLE {self.org_q}.{quote_identifier(ORG_RAW_STAGE)} "
+                    "ADD VolumeExact BIGINT UNSIGNED"
+                ))
             conn.execute(
                 text(
                     f"""
@@ -317,12 +323,12 @@ class SectorReturnRebuilder:
             f"""
             INSERT INTO {self.org_q}.{quote_identifier(ORG_RAW_STAGE)} (
                 `Date`, `Code`, `Open`, `High`, `Low`, `Close`,
-                `UpperLimit`, `LowerLimit`, `Volume`, `Turnover`,
+                `UpperLimit`, `LowerLimit`, `Volume`, `VolumeExact`, `Turnover`,
                 `AdjustmentFactor`, `AdjustmentOpen`, `AdjustmentHigh`,
                 `AdjustmentLow`, `AdjustmentClose`, `AdjustmentVolume`
             ) VALUES (
                 :Date, :Code, :Open, :High, :Low, :Close,
-                :UpperLimit, :LowerLimit, :Volume, :Turnover,
+                :UpperLimit, :LowerLimit, :Volume, :Volume, :Turnover,
                 :AdjustmentFactor, NULL, NULL, NULL, NULL, NULL
             )
             ON DUPLICATE KEY UPDATE
@@ -333,6 +339,7 @@ class SectorReturnRebuilder:
                 `UpperLimit` = VALUES(`UpperLimit`),
                 `LowerLimit` = VALUES(`LowerLimit`),
                 `Volume` = VALUES(`Volume`),
+                `VolumeExact` = VALUES(`VolumeExact`),
                 `Turnover` = VALUES(`Turnover`),
                 `AdjustmentFactor` = VALUES(`AdjustmentFactor`)
             """
@@ -441,7 +448,13 @@ class SectorReturnRebuilder:
                 existing_count = conn.execute(
                     text(f"SELECT COUNT(*) FROM {self.org_q}.{factor_q}")
                 ).scalar_one()
-            if existing_count:
+            columns = inspect(self.org_engine).get_columns(ORG_FACTOR_STAGE, schema=self.org_schema)
+            with self.org_engine.connect() as conn:
+                expected = conn.execute(text(
+                    f"SELECT COUNT(*) FROM {self.org_q}.{quote_identifier(ORG_RAW_STAGE)} "
+                    "WHERE AdjustmentFactor <> 1"
+                )).scalar_one()
+            if existing_count == expected and any(col["name"] == "ExRT" for col in columns):
                 self.logger.info(
                     "Reusing %s exact adjustment factors from staging.",
                     f"{existing_count:,}",
@@ -457,6 +470,7 @@ class SectorReturnRebuilder:
                         `Date` DATE NOT NULL,
                         `Code` VARCHAR(10) NOT NULL,
                         `AdjustmentFactor` DECIMAL(40, 20) NOT NULL,
+                        `ExRT` CHAR(1) NOT NULL,
                         PRIMARY KEY (`Date`, `Code`),
                         INDEX `idx_factor_code_date` (`Code`, `Date`)
                     ) ENGINE=InnoDB
@@ -467,9 +481,10 @@ class SectorReturnRebuilder:
         insert_sql = text(
             f"""
             INSERT INTO {self.org_q}.{factor_q}
-                (`Date`, `Code`, `AdjustmentFactor`)
-            VALUES (:Date, :Code, :AdjustmentFactor)
+                (`Date`, `Code`, `AdjustmentFactor`, `ExRT`)
+            VALUES (:Date, :Code, :AdjustmentFactor, :ExRT)
             ON DUPLICATE KEY UPDATE
+                `ExRT` = VALUES(`ExRT`),
                 `AdjustmentFactor` = VALUES(`AdjustmentFactor`)
             """
         )
@@ -493,11 +508,14 @@ class SectorReturnRebuilder:
                         factor_value = row.get("AdjFactor") or "1"
                         if Decimal(factor_value) == Decimal(1):
                             continue
+                        if row.get("ExRT") not in ("1", "2", "3"):
+                            raise ValueError(f"Unknown ExRT for {row['Code']} on {row['Date']}")
                         factors.append(
                             {
                                 "Date": row["Date"],
                                 "Code": row["Code"],
                                 "AdjustmentFactor": Decimal(factor_value),
+                                "ExRT": row["ExRT"],
                             }
                         )
             if factors:
@@ -543,6 +561,11 @@ class SectorReturnRebuilder:
                     f"LIKE {self.org_q}.`daily_prices`"
                 )
             )
+            columns = inspect(conn).get_columns(ORG_ADJUSTED_STAGE, schema=self.org_schema)
+            if not any(col["name"] == "VolumeExact" for col in columns):
+                conn.execute(text(f"ALTER TABLE {self.org_q}.{adjusted_q} ADD VolumeExact BIGINT UNSIGNED"))
+            if not any(col["name"] == "ExRT" for col in columns):
+                conn.execute(text(f"ALTER TABLE {self.org_q}.{adjusted_q} ADD ExRT CHAR(1)"))
             conn.execute(
                 text(
                     f"""
@@ -582,19 +605,19 @@ class SectorReturnRebuilder:
             f"""
             INSERT INTO {self.org_q}.{adjusted_q} (
                 `Date`, `Code`, `Open`, `High`, `Low`, `Close`,
-                `UpperLimit`, `LowerLimit`, `Volume`, `Turnover`,
+                `UpperLimit`, `LowerLimit`, `Volume`, `VolumeExact`, `Turnover`,
                 `AdjustmentFactor`, `AdjustmentOpen`, `AdjustmentHigh`,
                 `AdjustmentLow`, `AdjustmentClose`, `AdjustmentVolume`
             )
             SELECT
                 `Date`, `Code`, `Open`, `High`, `Low`, `Close`,
-                `UpperLimit`, `LowerLimit`, `Volume`, `Turnover`,
+                `UpperLimit`, `LowerLimit`, `Volume`, `VolumeExact`, `Turnover`,
                 `AdjustmentFactor`,
                 ROUND(CAST(`Open` AS DECIMAL(30, 10)), 1),
                 ROUND(CAST(`High` AS DECIMAL(30, 10)), 1),
                 ROUND(CAST(`Low` AS DECIMAL(30, 10)), 1),
                 ROUND(CAST(`Close` AS DECIMAL(30, 10)), 1),
-                ROUND(CAST(`Volume` AS DECIMAL(30, 10)), 0)
+                ROUND(CAST(COALESCE(`VolumeExact`, `Volume`) AS DECIMAL(30, 10)), 0)
             FROM {self.org_q}.{raw_q}
             WHERE `Date` >= :month_start
               AND `Date` < :next_month
@@ -623,19 +646,20 @@ class SectorReturnRebuilder:
             event_rows = conn.execute(
                 text(
                     f"""
-                    SELECT `Code`, `Date`, `AdjustmentFactor`
+                    SELECT `Code`, `Date`, `AdjustmentFactor`, `ExRT`
                     FROM {self.org_q}.{factor_q}
                     ORDER BY `Code`, `Date`
                     """
                 )
             ).all()
 
-        events_by_code: dict[str, list[tuple[date, Fraction]]] = defaultdict(list)
-        for code, event_date, adjustment_factor in event_rows:
+        events_by_code: dict[str, list[tuple[date, Fraction, str]]] = defaultdict(list)
+        for code, event_date, adjustment_factor, kind in event_rows:
             events_by_code[str(code)].append(
                 (
                     event_date,
                     Fraction(Decimal(adjustment_factor)).limit_denominator(1_000_000),
+                    kind,
                 )
             )
 
@@ -668,12 +692,12 @@ class SectorReturnRebuilder:
                     1
                 ),
                 `AdjustmentVolume` = ROUND(
-                    CAST(`Volume` AS DECIMAL(30, 10))
-                    * CAST(:multiplier_denominator AS DECIMAL(30, 0))
+                    CAST(COALESCE(`VolumeExact`, `Volume`) AS DECIMAL(30, 10))
+                    * CAST(:volume_denominator AS DECIMAL(30, 0))
                     / NULLIF(
-                        CAST(:multiplier_numerator AS DECIMAL(30, 0)), 0
+                        CAST(:volume_numerator AS DECIMAL(30, 0)), 0
                     ),
-                    0
+                    1
                 )
             WHERE `Code` = :code
               AND `Date` >= :interval_start
@@ -689,16 +713,21 @@ class SectorReturnRebuilder:
                 for code in code_batch:
                     events = events_by_code[code]
                     multiplier = Fraction(1)
-                    for _, factor in events:
+                    volume_factor = Fraction(1)
+                    for _, factor, kind in events:
                         multiplier *= factor
+                        if kind != "3":
+                            volume_factor *= factor
                     interval_start = self.start_date
-                    for event_date, factor in events:
-                        if interval_start < event_date and multiplier != 1:
+                    for event_date, factor, kind in events:
+                        if interval_start < event_date and (multiplier != 1 or volume_factor != 1):
                             result = conn.execute(
                                 update_sql,
                                 {
                                     "multiplier_numerator": multiplier.numerator,
                                     "multiplier_denominator": multiplier.denominator,
+                                    "volume_numerator": volume_factor.numerator,
+                                    "volume_denominator": volume_factor.denominator,
                                     "code": code,
                                     "interval_start": interval_start,
                                     "interval_end": event_date,
@@ -708,6 +737,8 @@ class SectorReturnRebuilder:
                             rows_updated += result.rowcount
                         interval_start = event_date
                         multiplier /= factor
+                        if kind != "3":
+                            volume_factor /= factor
             self.logger.info(
                 "Adjusted event intervals for %s/%s codes "
                 "(%s intervals, %s rows so far).",
@@ -726,7 +757,7 @@ class SectorReturnRebuilder:
                         ON factors.`Date` = prices.`Date`
                        AND factors.`Code` = prices.`Code`
                     SET prices.`AdjustmentFactor`
-                        = factors.`AdjustmentFactor`
+                        = factors.`AdjustmentFactor`, prices.`ExRT` = factors.`ExRT`
                     """
                 )
             )

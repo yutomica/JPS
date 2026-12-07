@@ -21,9 +21,16 @@ class PricesLoader(BaseLoader):
             self.logger.info(f"Fetching daily prices (v2) for date: {date_str}")
             response = self.api_client.get("/equities/bars/daily", params={"date": date_str})
 
+            quotes = list(response.get("data", []))
+            while response.get("pagination_key"):
+                response = self.api_client.get("/equities/bars/daily", params={
+                    "date": date_str, "pagination_key": response["pagination_key"],
+                })
+                quotes.extend(response.get("data", []))
+
             # DB用データリストの作成
             records = []
-            for q in response.get('data', []):
+            for q in quotes:
                 # APIの戻り値は全て文字列の場合があるため、適切な型変換を行うと安全ですが、
                 # SQLAlchemyがある程度吸収してくれます。ここでは明示的にキーを選択します。
                 record = {
@@ -36,7 +43,9 @@ class PricesLoader(BaseLoader):
                     "UpperLimit": q.get("UL"),
                     "LowerLimit": q.get("LL"),
                     "Volume": q.get("Vo"),
+                    "VolumeExact": q.get("Vo"),
                     "Turnover": q.get("Va"),
+                    "ExRT": q.get("ExRT"),
                     "AdjustmentFactor": q.get("AdjFactor"),
                     "AdjustmentOpen": q.get("AdjO"),
                     "AdjustmentHigh": q.get("AdjH"),

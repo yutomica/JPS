@@ -61,8 +61,10 @@ class DatabaseManager_ORG:
             Column('Close', Float, comment='終値'),
             Column('UpperLimit', String(10), comment='日通ストップ高フラグ（0：ストップ高以外, 1：ストップ高）'),
             Column('LowerLimit', String(10), comment='日通ストップ安フラグ（0：ストップ安以外, 1：ストップ安）'),
-            Column('Volume', Float, comment='出来高'), # API仕様上はNumberだが、大きな値になるためFloatかBigInt推奨
+            Column('Volume', Float, comment='出来高'),
+            Column('VolumeExact', BIGINT(unsigned=True), comment='配信元の整数出来高'),
             Column('Turnover', Float, comment='売買代金'),
+            Column('ExRT', CHAR(1), comment='権利落種類'),
             Column('AdjustmentFactor', Double, comment='調整係数'),
             Column('AdjustmentOpen', Double, comment='調整後始値'),
             Column('AdjustmentHigh', Double, comment='調整後高値'),
@@ -395,6 +397,13 @@ class DatabaseManager_ORG:
         """
         try:
             self.metadata.create_all(self.engine)
+            price_columns = {col["name"]: col["type"] for col in inspect(self.engine).get_columns("daily_prices")}
+            if "VolumeExact" not in price_columns:
+                with self.engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE daily_prices ADD VolumeExact BIGINT UNSIGNED, ALGORITHM=INSTANT"))
+            if "ExRT" not in price_columns:
+                with self.engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE daily_prices ADD COLUMN ExRT CHAR(1), ALGORITHM=INSTANT"))
             primary_key = inspect(self.engine).get_pk_constraint('short_sale_report').get('constrained_columns', [])
             if primary_key != ['DiscDate', 'CalcDate', 'Code', 'SSName']:
                 with self.engine.begin() as conn:

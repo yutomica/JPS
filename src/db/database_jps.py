@@ -1,6 +1,6 @@
 
 import logging
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Float, Date, BigInteger, Text, inspect
+from sqlalchemy import create_engine, MetaData, Table, Column, String, Float, Date, BigInteger, Text, Numeric, inspect, text
 from sqlalchemy.dialects.mysql import insert, INTEGER, BIGINT, VARCHAR, CHAR
 from sqlalchemy.engine import Engine
 
@@ -39,6 +39,7 @@ class DatabaseManager_JPS:
             Column('Low', Float),
             Column('Close', Float),
             Column('Volume', INTEGER(unsigned=True)),
+            Column('AdjustedVolume', Numeric(30, 1), comment='分割・併合調整済み出来高'),
             Column('Volume_p', BIGINT(unsigned=True)),
             Column('date', Date, primary_key=True),
         )
@@ -88,6 +89,9 @@ class DatabaseManager_JPS:
         """
         try:
             self.metadata.create_all(self.engine)
+            if "AdjustedVolume" not in {col["name"] for col in inspect(self.engine).get_columns("sp_d")}:
+                with self.engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE sp_d ADD COLUMN AdjustedVolume DECIMAL(30,1), ALGORITHM=INSTANT"))
             self.logger.info("Tables initialized successfully.")
         except Exception as e:
             self.logger.error(f"Failed to initialize database tables: {e}")
